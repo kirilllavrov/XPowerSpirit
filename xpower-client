@@ -47,8 +47,9 @@ XPowerSpirit Client — управление Xray TProxy
 EOF
 }
 
-# Порт локального DNS-инбаунда Xray (dns-local) — из config.json,
-# т.к. установщик может выбрать 5353 (resolved/dnsmasq) или 53 (resolv.conf)
+# Порт локального DNS-инбаунда Xray (dns-local) — из config.json.
+# Печатает пустую строку, если инбаунда нет (режим none / --no-dns):
+# в этом режиме системный DNS остаётся своим и проверять нечего.
 dns_local_port() {
     python3 -c "
 import json
@@ -59,11 +60,9 @@ try:
         if ib.get('tag') == 'dns-local':
             print(ib.get('port', 5353))
             break
-    else:
-        print(5353)
 except Exception:
-    print(5353)
-" 2>/dev/null || echo 5353
+    pass
+" 2>/dev/null || true
 }
 
 # Порт TProxy-инбаунда — из config.json (задаётся в settings.json → tproxy.port)
@@ -354,13 +353,18 @@ do_test() {
         echo -e "${RED}○ нет соединения${NC}"
     fi
 
-    # DNS через Xray
+    # DNS через Xray. Инбаунд dns-local есть только когда системный резолвер
+    # направлен в Xray: при --no-dns (mode=none) его нет, и проверка бессмысленна.
     DNS_PORT="$(dns_local_port)"
-    echo -n "  DNS (Xray :${DNS_PORT}): "
-    if dns_check "$DNS_PORT"; then
-        echo -e "${GREEN}● OK${NC}"
+    if [ -z "$DNS_PORT" ]; then
+        echo -e "  DNS (Xray):       ${YELLOW}○ инбаунд отключён (режим none — системный DNS не перенаправлен)${NC}"
     else
-        echo -e "${YELLOW}○ не отвечает${NC}"
+        echo -n "  DNS (Xray :${DNS_PORT}): "
+        if dns_check "$DNS_PORT"; then
+            echo -e "${GREEN}● OK${NC}"
+        else
+            echo -e "${YELLOW}○ не отвечает${NC}"
+        fi
     fi
 
     # Google connectivity check (тест прокси)

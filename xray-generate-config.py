@@ -37,6 +37,12 @@ LOG_DIR = os.environ.get("XPOWER_LOG_DIR", "/var/log/xpower")
 #   53   — если используется голый /etc/resolv.conf (glibc порт не поддерживает)
 DNS_LOCAL_PORT = 5353
 
+# Режим настройки системного DNS, как его записал установщик:
+#   resolved | dnsmasq | resolvconf | none | "" (установщик не запускался)
+# На сам конфиг не влияет — инбаунд dns-local создаётся всегда, чтобы DNS можно
+# было направить в Xray вручную. Используется для сообщений и диагностики.
+DNS_MODE = ""
+
 # Порт TProxy-инбаунда (tproxy-in). Читается из settings.json → tproxy.port.
 TPROXY_PORT = 12345
 
@@ -100,12 +106,13 @@ ROUTING_CONFIG = {
 def load_settings():
     """Загружает настройки из /etc/xpower/settings.json"""
     global ROUTING_CONFIG, DNS_LOCAL_PORT, TPROXY_PORT
-    global DNS_SERVERS, DNS_HOSTS, API_ENABLED, API_PORT
+    global DNS_SERVERS, DNS_HOSTS, API_ENABLED, API_PORT, DNS_MODE
     if os.path.isfile(SETTINGS_FILE):
         try:
             with open(SETTINGS_FILE) as f:
                 settings = json.load(f)
             dns_cfg = settings.get("dns", {})
+            DNS_MODE = str(dns_cfg.get("mode") or "")
             try:
                 DNS_LOCAL_PORT = int(dns_cfg.get("local_port", 5353))
             except (TypeError, ValueError):
@@ -245,6 +252,13 @@ def base_config() -> dict:
         ]
     }
 
+    # Инбаунд dns-local нужен только тогда, когда системный резолвер направлен в
+    # Xray (resolved/dnsmasq/resolv.conf). При mode=none (--no-dns) система на
+    # него не смотрит, а сам инбаунд занимал бы порт 5353 — на десктопах его
+    # держит mDNS/avahi, и Xray падал бы с "bind: address already in use".
+    if DNS_MODE == "none":
+        cfg["inbounds"] = [ib for ib in cfg["inbounds"] if ib.get("tag") != "dns-local"]
+
     # Статистика и API: нужны `xpower-client status` (трафик и активные ноды).
     # Упрощённый режим (api.listen) не требует отдельного inbound и правила
     # роутинга; ключи статистики — outbound>>>tag>>>traffic>>>uplink|downlink.
@@ -290,7 +304,7 @@ def write_status(mode: str, servers: int, reason: str) -> None:
 def build_direct_config() -> dict:
     """Создаёт DIRECT-конфиг (без прокси) для режима 'hole'"""
     cfg = base_config()
-    cfg["outbounds"] = [make_direct_outbound(), make_block_outbound(), build_dns_outbound()]
+    cfg["outbounds"] = base_outbounds()
     cfg["routing"] = {
         "domainStrategy": ROUTING_CONFIG["domainStrategy"],
         "rules": build_rules([], direct_mode=True)
@@ -312,6 +326,19 @@ def build_dns_outbound() -> dict:
             ]
         }
     }
+
+
+def base_outbounds() -> list:
+    """
+    Базовые outbounds: direct + block (+ dns-out, если есть инбаунд dns-local).
+    При mode=none dns-out недостижим (нет ни инбаунда, ни правила), поэтому не
+    добавляем его — секция cfg['dns'] при этом остаётся: она нужна routing'у
+    (domainStrategy IPOnDemand → резолв доменов для direct_ips/geoip:ru).
+    """
+    outs = [make_direct_outbound(), make_block_outbound()]
+    if DNS_MODE != "none":
+        outs.append(build_dns_outbound())
+    return outs
 
 
 def make_direct_outbound() -> dict:
@@ -346,7 +373,7 @@ def build_proxy_config(proxy_outbounds: list) -> dict:
     Используется всеми форматами (unified, json, vless).
     """
     cfg = base_config()
-    cfg["outbounds"] = proxy_outbounds + [make_direct_outbound(), make_block_outbound(), build_dns_outbound()]
+    cfg["outbounds"] = proxy_outbounds + base_outbounds()
     cfg.update(build_burst_observatory(proxy_outbounds))
     routing = {
         "domainStrategy": ROUTING_CONFIG["domainStrategy"],
@@ -375,13 +402,18 @@ def build_rules(proxy_outbounds: list, direct_mode: bool = False) -> list:
     Если несколько прокси, использует балансировщик.
     Если один прокси, использует прямой outboundTag.
     """
-    rules = [
-        # Клиентский DNS (от dnsmasq) → dns-out (hijack → dns-inbuilt)
-        {
+    rules = []
+
+    # Клиентский DNS (от resolved/dnsmasq/resolv.conf) → dns-out (hijack →
+    # dns-inbuilt). При mode=none инбаунда dns-local нет — правило не нужно.
+    if DNS_MODE != "none":
+        rules.append({
             "type": "field",
             "inboundTag": ["dns-local"],
             "outboundTag": "dns-out"
-        },
+        })
+
+    rules += [
         # Ловим DNS через DoH, которые прошли мимо dnsmasq (от браузера)
         {
             "type": "field",
@@ -503,7 +535,16 @@ def main():
     
     # Загружаем настройки из единого JSON-конфига
     load_settings()
-    print(f"  → TProxy: 0.0.0.0:{TPROXY_PORT}, локальный DNS: 127.0.0.1:{DNS_LOCAL_PORT}", file=sys.stderr)
+    if DNS_MODE == "none":
+        # Системный DNS не перенастраивали (--no-dns): инбаунда dns-local нет
+        # вовсе, поэтому порт незачем занимать.
+        print(f"  → TProxy: 0.0.0.0:{TPROXY_PORT}; инбаунд dns-local не создаётся"
+              f" (системный DNS не перенастраивается)", file=sys.stderr)
+    elif DNS_MODE:
+        print(f"  → TProxy: 0.0.0.0:{TPROXY_PORT}, локальный DNS: 127.0.0.1:{DNS_LOCAL_PORT}"
+              f" ({DNS_MODE})", file=sys.stderr)
+    else:
+        print(f"  → TProxy: 0.0.0.0:{TPROXY_PORT}, локальный DNS: 127.0.0.1:{DNS_LOCAL_PORT}", file=sys.stderr)
     
     print("  → Обработка унифицированной подписки", file=sys.stderr)
     try:

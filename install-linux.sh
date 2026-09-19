@@ -147,29 +147,54 @@ detect_os() {
 install_packages() {
     log_step "Установка зависимостей..."
 
+    # Базовый набор
     # e2fsprogs — это chattr, которым установщик защищает /etc/resolv.conf от
     # перезаписи NetworkManager (в минимальных образах его может не быть)
     local pkgs="curl jq python3 unzip nftables e2fsprogs"
 
+    # ss нужен, чтобы выбрать свободный порт для инбаунда dns-local: без него
+    # порт 5353 (его держит mDNS/avahi) считался бы свободным и Xray падал бы
+    # при старте с "bind: address already in use".
+    # Имя пакета различается: Debian/Ubuntu — iproute2, Fedora/RHEL — iproute.
+    local iproute_pkg="iproute2"
+    case "$OS_ID" in
+        fedora|rhel|centos|rocky|almalinux) iproute_pkg="iproute" ;;
+    esac
+
+    # Установка не должна ронять всю установку из-за одного недоступного
+    # пакета (например, iproute2 отсутствует в репозитории) — ниже проверяем
+    # наличие критичных команд отдельно.
+    local failed=0
     case "$OS_ID" in
         ubuntu|debian)
-            run_cmd apt-get update -qq
-            run_cmd apt-get install -y -qq $pkgs
+            run_cmd apt-get update -qq || true
+            run_cmd apt-get install -y -qq $pkgs "$iproute_pkg" || failed=1
             ;;
         fedora)
-            run_cmd dnf install -y $pkgs
+            run_cmd dnf install -y $pkgs "$iproute_pkg" || failed=1
             ;;
         rhel|centos|rocky|almalinux)
             if command -v dnf &>/dev/null; then
-                run_cmd dnf install -y $pkgs
+                run_cmd dnf install -y $pkgs "$iproute_pkg" || failed=1
             else
-                run_cmd yum install -y $pkgs
+                run_cmd yum install -y $pkgs "$iproute_pkg" || failed=1
             fi
             ;;
         *)
-            log_warn "Неизвестный пакетный менеджер. Установите вручную: $pkgs"
+            log_warn "Неизвестный пакетный менеджер. Установите вручную: $pkgs $iproute_pkg"
             ;;
     esac
+    if [ "$failed" -eq 1 ]; then
+        log_warn "Часть пакетов установить не удалось — продолжаю установку"
+    fi
+
+    if ! $DRY_RUN; then
+        for cmd in curl jq python3 nft; do
+            command -v "$cmd" >/dev/null 2>&1 || die "Не найдена команда '$cmd' — установите её вручную и запустите установку снова"
+        done
+        command -v ss >/dev/null 2>&1 || \
+            log_warn "Команда ss недоступна (пакет ${iproute_pkg}) — свободный порт dns-local определю через python3"
+    fi
 
     log_info "Зависимости установлены"
 }
@@ -293,6 +318,17 @@ do_install() {
     # 0c. Проверка обязательных параметров
     [ -z "$SUB_URL" ] && die "--sub=URL обязателен"
 
+    # 0d. Переустановка поверх работающего клиента: останавливаем свой сервис.
+    # Иначе его собственный инбаунд dns-local займёт порт 53/5353, и
+    # detect_dns_mode примет его за чужой резолвер — режим DNS «потеряется»
+    # (mode=none, инбаунд уберётся, а resolv.conf останется смотреть на
+    # несуществующий порт). Заодно ExecStopPost снимает старые правила nftables.
+    if [ -f /etc/systemd/system/xpower-client.service ]; then
+        log_info "Останавливаю текущий сервис перед переустановкой"
+        run_cmd systemctl stop xpower-client 2>/dev/null || true
+        sleep 1
+    fi
+
     # 1. Устанавливаем зависимости
     install_packages
 
@@ -386,6 +422,27 @@ do_install() {
     if $SETUP_DNS; then
         log_step "Определение режима DNS..."
         detect_dns_mode
+    else
+        # --no-dns: системный DNS не трогаем, но инбаунд dns-local в config.json
+        # всё равно создаётся. Фиксируем mode=none и ВСЕГДА пересчитываем порт —
+        # иначе он унаследуется от прошлой установки (например, 53 из режима
+        # resolvconf) или останется 5353, занятый mDNS/avahi, и Xray не стартует.
+        #
+        # Если предыдущая установка уже перенастроила системный DNS (resolved/
+        # dnsmasq/resolv.conf), возвращаем его — иначе настройки останутся
+        # указывать на порт, который инбаунд больше не слушает, и DNS сломается.
+        log_step "Настройка DNS пропущена (--no-dns)..."
+        if dns_touched; then
+            log_warn "Найдена прежняя настройка DNS от XPowerSpirit — возвращаю системный резолвер"
+            restore_system_dns
+        fi
+        # Инбаунд dns-local в этом режиме не создаётся (см. генератор): система
+        # на него не смотрит, а порт 5353 на десктопах держит mDNS/avahi —
+        # незачем его занимать и рисковать падением Xray.
+        DNS_MODE="none"
+        settings_set ".dns.mode" "$DNS_MODE"
+        log_info "Системный DNS не изменяем (systemd-resolved/dnsmasq/resolv.conf не тронуты)"
+        log_info "Инбаунд dns-local не создаётся: порт не занимаем, конфликт с mDNS/avahi исключён"
     fi
 
     # 6. Генерация config.json (до nftables — нужны IP прокси для bypass)
@@ -431,6 +488,21 @@ SYSCTLEOF
         else
             log_warn "Сервис не запустился. Проверьте: systemctl status xpower-client"
             log_warn "Логи: journalctl -u xpower-client -f"
+            # Самая частая причина на десктопах: порты заняты (5353 держит
+            # mDNS/avahi, 12345 — другой прокси). Xray в таком случае падает
+            # с "bind: address already in use", а без подсказки это неочевидно.
+            if [ "$DNS_MODE" != "none" ] && port_busy "$DNS_LOCAL_PORT" \
+               && [ "$(port_owner "$DNS_LOCAL_PORT")" != "xray" ]; then
+                log_warn "Порт ${DNS_LOCAL_PORT} (dns-local) занят — Xray не может его слушать."
+                log_warn "Освободите порт или задайте другой: settings.json → dns.local_port, затем обновите конфиг"
+            fi
+            local tproxy_port
+            tproxy_port="$(settings_get '.tproxy.port')"
+            if [ -n "$tproxy_port" ] && port_busy "$tproxy_port" \
+               && [ "$(port_owner "$tproxy_port")" != "xray" ]; then
+                log_warn "Порт ${tproxy_port} (tproxy-in) занят — Xray не может его слушать."
+                log_warn "Освободите порт или задайте другой: settings.json → tproxy.port, затем обновите конфиг"
+            fi
         fi
     fi
 
@@ -472,38 +544,8 @@ do_uninstall() {
         ip route flush table 100 2>/dev/null || true
     fi
 
-    # Восстановление DNS (systemd-resolved)
-    if [ -f /etc/systemd/resolved.conf.d/xpower.conf ]; then
-        run_cmd rm -f /etc/systemd/resolved.conf.d/xpower.conf
-        if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
-            run_cmd systemctl restart systemd-resolved
-        fi
-        log_info "systemd-resolved восстановлен"
-    fi
-
-    # Восстановление DNS (resolv.conf)
-    if [ -f "${CONFIG_DIR}/resolv.conf.bak" ]; then
-        chattr -i /etc/resolv.conf 2>/dev/null || true
-        run_cmd cp "${CONFIG_DIR}/resolv.conf.bak" /etc/resolv.conf
-        log_info "/etc/resolv.conf восстановлен"
-    fi
-
-    # Если установка заменяла симлинк — возвращаем симлинк
-    if [ -f "${CONFIG_DIR}/resolv.conf.link" ]; then
-        chattr -i /etc/resolv.conf 2>/dev/null || true
-        run_cmd rm -f /etc/resolv.conf
-        run_cmd ln -sf "$(cat "${CONFIG_DIR}/resolv.conf.link")" /etc/resolv.conf
-        log_info "resolv.conf снова симлинк → $(cat "${CONFIG_DIR}/resolv.conf.link")"
-    fi
-
-    # Восстановление DNS (dnsmasq)
-    if [ -f /etc/dnsmasq.d/xpower.conf ]; then
-        run_cmd rm -f /etc/dnsmasq.d/xpower.conf
-        if systemctl is-active --quiet dnsmasq 2>/dev/null; then
-            run_cmd systemctl restart dnsmasq
-        fi
-        log_info "dnsmasq восстановлен"
-    fi
+    # Восстановление системного DNS (systemd-resolved / resolv.conf / dnsmasq)
+    restore_system_dns
 
     # Удаление файлов (best-effort: ошибка одного rm не должна прерывать остальное)
     for path in "$INSTALL_DIR" "$STATE_DIR" "$LOG_DIR" "$CACHE_DIR" "$CONFIG_DIR" "$USER_CONFIG_DIR"; do
@@ -552,19 +594,25 @@ install_xray() {
         fi
     fi
 
-    # Ожидание GitHub API
-    for i in $(seq 1 10); do
-        if curl -s --max-time 3 https://api.github.com >/dev/null 2>&1; then
-            break
-        fi
-        [ "$i" = "10" ] && die "GitHub API недоступен после 10 попыток"
+    # Короткое ожидание GitHub API: он бывает недоступен из-за сети или
+    # rate-limit, и ронять из-за этого установку нельзя (см. ниже).
+    for i in $(seq 1 3); do
+        curl -s --max-time 3 https://api.github.com >/dev/null 2>&1 && break
         sleep 2
     done
 
     # `|| true` обязательно: при set -o pipefail сбой curl обрывал бы установку
     LATEST_VERSION=$(curl -s --max-time 15 https://api.github.com/repos/XTLS/Xray-core/releases/latest |
         jq -r '.tag_name // empty' 2>/dev/null || true)
-    [ -z "$LATEST_VERSION" ] && die "Не удалось получить версию Xray"
+    if [ -z "$LATEST_VERSION" ]; then
+        # Версию не узнать (нет сети / rate-limit) — но если рабочий Xray уже
+        # установлен, установка должна продолжиться: прокси важнее обновления.
+        if [ -x /usr/local/bin/xray ]; then
+            log_warn "Не удалось узнать последнюю версию Xray (нет доступа к GitHub API) — оставляю установленную"
+            return 0
+        fi
+        die "Не удалось получить версию Xray (нет доступа к GitHub API)"
+    fi
 
     ARCH=$(uname -m)
     case "$ARCH" in
@@ -591,8 +639,13 @@ install_xray() {
         log_warn "Не удалось скачать .dgst — проверка SHA будет пропущена"
     fi
 
-    # Скачиваем ZIP
-    if ! curl -sSL --max-time 120 "$ZIP_URL" -o "$TMP_DIR/xray.zip"; then
+    # Скачиваем ZIP (300 с — GitHub из РФ бывает очень медленным)
+    if ! curl -sSL --max-time 300 "$ZIP_URL" -o "$TMP_DIR/xray.zip"; then
+        # Сеть/GitHub подвели — но рабочий бинарник уже есть, не роняем установку
+        if [ -x /usr/local/bin/xray ]; then
+            log_warn "Не удалось скачать Xray — оставляю установленную версию"
+            return 0
+        fi
         die "Не удалось скачать Xray"
     fi
 
@@ -620,10 +673,53 @@ install_xray() {
 #   НАСТРОЙКА DNS
 # ============================================
 
-# Занят ли порт каким-нибудь слушателем (tcp или udp)
+# Занят ли порт каким-нибудь слушателем (tcp или udp).
+# Основной путь — `ss` (пакет iproute2), но в минимальных системах его может не
+# быть, поэтому есть фолбэк на python3 (он в зависимостях): пробуем забиндиться
+# так же, как это делает Xray — 127.0.0.1, TCP и UDP. Без фолбэка порт 5353
+# (mDNS/avahi) считался бы свободным и Xray падал бы при старте.
 port_busy() {
     local port="$1"
-    ss -lnut 2>/dev/null | awk -v pat=":${port}$" 'NR > 1 { for (i = 1; i <= NF; i++) if ($i ~ pat) found = 1 } END { exit found ? 0 : 1 }'
+
+    if command -v ss >/dev/null 2>&1; then
+        ss -lnut 2>/dev/null | awk -v pat=":${port}$" 'NR > 1 { for (i = 1; i <= NF; i++) if ($i ~ pat) found = 1 } END { exit found ? 0 : 1 }'
+        return $?
+    fi
+
+    python3 - "$port" <<'PY'
+import socket, sys
+
+port = int(sys.argv[1])
+busy = False
+for typ in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+    s = socket.socket(socket.AF_INET, typ)
+    try:
+        s.bind(("127.0.0.1", port))
+    except OSError:
+        busy = True
+    finally:
+        s.close()
+sys.exit(0 if busy else 1)
+PY
+}
+
+# Имя процесса, который слушает порт (по ss). Пусто, если узнать не удалось
+# (нет прав/ss) — тогда считаем владельца неизвестным.
+port_owner() {
+    local port="$1"
+    ss -lnutp 2>/dev/null | grep -E ":${port} " | grep -oE 'users:\(\("[^"]+"' | head -1 | sed 's/.*(("//; s/"$//'
+}
+
+# Свободный порт для инбаунда dns-local: 5353 и далее до 5370.
+# 5353 на десктопах занимает mDNS/avahi, поэтому при занятости берём соседний.
+# Вызывается и при --no-dns: инбаунд в config.json создаётся всегда, и он не
+# должен конфликтовать с занятым портом (иначе Xray не запустится).
+pick_free_dns_port() {
+    local p=5353
+    while port_busy "$p" && [ "$p" -lt 5370 ]; do
+        p=$((p + 1))
+    done
+    echo "$p"
 }
 
 # Определяет, КАК система будет отдавать DNS в Xray, и какой порт должен
@@ -642,7 +738,15 @@ detect_dns_mode() {
     elif systemctl is-active --quiet dnsmasq 2>/dev/null; then
         DNS_MODE="dnsmasq"
     elif port_busy 53; then
-        log_warn "Порт 53 занят неизвестным резолвером — DNS не перенастраиваем"
+        # Порт 53 может держать наш же Xray (переустановка поверх работающего
+        # клиента) — это не чужой резолвер, конфликта не будет.
+        if [ "$(port_owner 53)" = "xray" ]; then
+            log_info "Порт 53 занят нашим Xray (переустановка) — используем :53"
+            DNS_MODE="resolvconf"
+            DNS_LOCAL_PORT=53
+        else
+            log_warn "Порт 53 занят неизвестным резолвером — DNS не перенастраиваем"
+        fi
     else
         DNS_MODE="resolvconf"
         DNS_LOCAL_PORT=53
@@ -652,12 +756,8 @@ detect_dns_mode() {
     # занятом 5353 (его держит mDNS/avahi) можно взять соседний свободный порт
     case "$DNS_MODE" in
         resolved|dnsmasq)
-            local p=5353
-            while port_busy "$p" && [ "$p" -lt 5370 ]; do
-                p=$((p + 1))
-            done
-            [ "$p" != 5353 ] && log_warn "Порт 5353 занят (mDNS/avahi) — использую ${p}"
-            DNS_LOCAL_PORT="$p"
+            DNS_LOCAL_PORT="$(pick_free_dns_port)"
+            [ "$DNS_LOCAL_PORT" != 5353 ] && log_warn "Порт 5353 занят (mDNS/avahi) — использую ${DNS_LOCAL_PORT}"
             ;;
     esac
 
@@ -682,6 +782,12 @@ setup_dns() {
         log_dry "Настройка DNS: режим ${DNS_MODE:-?}, порт Xray ${DNS_LOCAL_PORT}"
         return 0
     fi
+
+    # Прошлая установка могла защитить /etc/resolv.conf от NetworkManager через
+    # chattr +i — тогда любая запись падает с "Operation not permitted" и
+    # повторная установка обрывается. Бит снимаем всегда (обратно поставим ниже
+    # только в режиме resolvconf).
+    chattr -i /etc/resolv.conf 2>/dev/null || true
 
     case "$DNS_MODE" in
         resolved)
@@ -741,8 +847,62 @@ EOF
 
         *)
             log_warn "DNS не настроен автоматически (резолвер не распознан)"
+            # Если резолвер не распознали, а наш прошлый XPowerSpirit уже правил
+            # системный DNS — возвращаем его: иначе настройки останутся
+            # указывать на инбаунд, которого в этом режиме нет.
+            if dns_touched; then
+                log_warn "Прежняя настройка DNS от XPowerSpirit неактуальна — возвращаю системный резолвер"
+                restore_system_dns
+            fi
             ;;
     esac
+}
+
+# Меняла ли установка системный DNS (есть ли наши следы)
+dns_touched() {
+    [ -f "${CONFIG_DIR}/resolv.conf.bak" ] || [ -f "${CONFIG_DIR}/resolv.conf.link" ] || \
+    [ -f /etc/systemd/resolved.conf.d/xpower.conf ] || [ -f /etc/dnsmasq.d/xpower.conf ]
+}
+
+# Возврат системного DNS в исходное состояние: снимаем нашу настройку
+# (systemd-resolved, dnsmasq, /etc/resolv.conf + immutable-бит).
+# Вызывается при --uninstall и при установке с --no-dns, чтобы система не
+# осталась со ссылкой на порт, который инбаунд Xray больше не слушает.
+restore_system_dns() {
+    if [ -f /etc/systemd/resolved.conf.d/xpower.conf ]; then
+        run_cmd rm -f /etc/systemd/resolved.conf.d/xpower.conf
+        if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+            run_cmd systemctl restart systemd-resolved
+        fi
+        log_info "systemd-resolved восстановлен"
+    fi
+
+    if [ -f "${CONFIG_DIR}/resolv.conf.bak" ]; then
+        chattr -i /etc/resolv.conf 2>/dev/null || true
+        run_cmd cp "${CONFIG_DIR}/resolv.conf.bak" /etc/resolv.conf
+        # Файл-след больше не нужен: система вернулась в исходное состояние
+        run_cmd rm -f "${CONFIG_DIR}/resolv.conf.bak"
+        log_info "/etc/resolv.conf восстановлен"
+    fi
+
+    # Если установка заменяла симлинк — возвращаем симлинк
+    if [ -f "${CONFIG_DIR}/resolv.conf.link" ]; then
+        chattr -i /etc/resolv.conf 2>/dev/null || true
+        run_cmd rm -f /etc/resolv.conf
+        run_cmd ln -sf "$(cat "${CONFIG_DIR}/resolv.conf.link")" /etc/resolv.conf
+        log_info "resolv.conf снова симлинк → $(cat "${CONFIG_DIR}/resolv.conf.link")"
+        run_cmd rm -f "${CONFIG_DIR}/resolv.conf.link"
+    fi
+
+    if [ -f /etc/dnsmasq.d/xpower.conf ]; then
+        run_cmd rm -f /etc/dnsmasq.d/xpower.conf
+        if systemctl is-active --quiet dnsmasq 2>/dev/null; then
+            run_cmd systemctl restart dnsmasq
+        fi
+        log_info "dnsmasq восстановлен"
+    fi
+
+    return 0
 }
 
 # ============================================

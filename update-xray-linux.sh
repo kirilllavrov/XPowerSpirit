@@ -53,6 +53,9 @@ LOG="${LOG_DIR}/update.log"
 
 mkdir -p "$STATE_DIR" "$LOG_DIR" "$CACHE_DIR" "$TMP_DIR"
 
+# Чистим временный каталог при любом выходе (в т.ч. аварийном).
+trap 'rm -rf "$TMP_DIR"' EXIT
+
 echo "===== $(date '+%Y-%m-%d %H:%M:%S') =====" >>"$LOG"
 
 die() {
@@ -237,7 +240,13 @@ else
         REMOTE_SHA=$(extract_sha256 "${STATE_DIR}/xray.dgst")
 
         if [ -n "$REMOTE_SHA" ]; then
-            if [ -f "$SHA_FILE" ] && [ "$(cat "$SHA_FILE")" = "$REMOTE_SHA" ]; then
+            # Проверяем не только SHA последнего скачанного ZIP, но и реально
+            # установленную версию бинарника: SHA мог сохраниться при прошлой
+            # неудачной установке (или бинарник заменён вручную).
+            INSTALLED_VER=$(/usr/local/bin/xray version 2>/dev/null | head -n1 | awk '{print $2}' || true)
+            LATEST_NO_V="${LATEST_VERSION#v}"
+            if [ -f "$SHA_FILE" ] && [ "$(cat "$SHA_FILE")" = "$REMOTE_SHA" ] && \
+               [ "$INSTALLED_VER" = "$LATEST_NO_V" ]; then
                 echo "✓ Xray ZIP не изменился (${LATEST_VERSION})" >>"$LOG"
             else
                 FREE_TMP=$(df /tmp | awk 'NR==2 {print $4}')
@@ -248,7 +257,6 @@ else
                     if fetch_url "$ZIP_URL" "$ZIP_DEST"; then
                         LOCAL_SHA=$(sha256sum "$ZIP_DEST" | awk '{print $1}' || true)
                         if [ "$LOCAL_SHA" = "$REMOTE_SHA" ]; then
-                            echo "$REMOTE_SHA" >"$SHA_FILE"
                             unzip -qo "$ZIP_DEST" -d "$TMP_DIR"
                             if [ -f "$TMP_DIR/xray" ]; then
                                 systemctl stop xpower-client 2>/dev/null || true
@@ -258,6 +266,10 @@ else
                                 if cp "$TMP_DIR/xray" /usr/local/bin/xray.new 2>>"$LOG" && \
                                    chmod 755 /usr/local/bin/xray.new && \
                                    mv -f /usr/local/bin/xray.new /usr/local/bin/xray; then
+                                    # SHA пишем только после успешной установки,
+                                    # иначе при следующем запуске скрипт решит,
+                                    # что обновление уже применено.
+                                    echo "$REMOTE_SHA" >"$SHA_FILE"
                                     echo "[+] Xray обновлён до ${LATEST_VERSION}" >>"$LOG"
                                 else
                                     rm -f /usr/local/bin/xray.new
@@ -308,7 +320,10 @@ update_geo() {
         return 1
     fi
 
-    if [ -f "$SHA_FILE" ] && [ "$(cat "$SHA_FILE")" = "$REMOTE_SHA" ] && [ -f "$DEST" ]; then
+    # Сравниваем реальный SHA файла на диске, а не только сохранённый в state:
+    # при прошлой неудачной замене state мог разойтись с фактическим файлом.
+    if [ -f "$DEST" ] && [ "$(sha256sum "$DEST" | awk '{print $1}')" = "$REMOTE_SHA" ]; then
+        echo "$REMOTE_SHA" >"$SHA_FILE"
         echo "✓ $BASE не изменился" >>"$LOG"
         return 0
     fi
@@ -325,13 +340,17 @@ update_geo() {
         return 1
     fi
 
-    mv "$TMP_DEST" "$DEST"
+    if ! mv -f "$TMP_DEST" "$DEST" 2>>"$LOG"; then
+        echo "[X] Не удалось заменить $BASE — оставляем текущий" >>"$LOG"
+        rm -f "$TMP_DEST"
+        return 1
+    fi
     echo "$REMOTE_SHA" >"$SHA_FILE"
     echo "[+] $BASE обновлён" >>"$LOG"
 }
 
-update_geo "$GEOIP_URL" "$GEOIP" || true
-update_geo "$GEOSITE_URL" "$GEOSITE" || true
+update_geo "$GEOIP_URL" "$GEOIP" || echo "[!] geoip.dat не обновлён — используем текущий" >>"$LOG"
+update_geo "$GEOSITE_URL" "$GEOSITE" || echo "[!] geosite.dat не обновлён — используем текущий" >>"$LOG"
 
 # ============================================
 #   ГЕНЕРАЦИЯ CONFIG.JSON
@@ -376,12 +395,12 @@ if curl -sSL --max-time 30 \
                 < "$PARSED_TMP" 2>>"$LOG"; then
 
                 if /usr/local/bin/xray run -test -config "$CONFIG_TMP" >>"$LOG" 2>&1; then
-                    mv "$CONFIG_TMP" "$CONFIG_JSON"
-                    echo "[+] config.json обновлён" >>"$LOG"
-                    
-                    # Сравниваем старый и новый конфиг
-                    echo "→ Обновлены прокси:" >>"$LOG"
-                    python3 -c "
+                    if mv -f "$CONFIG_TMP" "$CONFIG_JSON" 2>>"$LOG"; then
+                        echo "[+] config.json обновлён" >>"$LOG"
+
+                        # Сравниваем старый и новый конфиг
+                        echo "→ Обновлены прокси:" >>"$LOG"
+                        python3 -c "
 import json
 with open('$CONFIG_JSON') as f:
     cfg = json.load(f)
@@ -390,6 +409,9 @@ print(f'  Серверов: {len(tags)}')
 for t in tags:
     print(f'    - {t}')
 " 2>/dev/null >>"$LOG"
+                    else
+                        echo "[X] Не удалось заменить config.json — оставляем старый" >>"$LOG"
+                    fi
                 else
                     echo "[X] Новый config.json невалиден — оставляем старый" >>"$LOG"
                     /usr/local/bin/xray run -test -config "$CONFIG_TMP" 2>>"$LOG" || true
@@ -444,8 +466,7 @@ fi
 # ============================================
 #   ОЧИСТКА
 # ============================================
-
-rm -rf "$TMP_DIR"
+# $TMP_DIR удаляется по trap на EXIT (в т.ч. при аварийном завершении)
 
 echo "===== Готово =====" >>"$LOG"
 

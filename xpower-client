@@ -116,8 +116,8 @@ traffic_stats() {
     raw="$(/usr/local/bin/xray api statsquery --server="127.0.0.1:$(api_port)" -pattern "" 2>/dev/null)" || return 1
     [ -n "$raw" ] || return 1
 
-    printf '%s' "$raw" | python3 -c '
-import json, re, sys
+    printf '%s' "$raw" | XPOWER_CONFIG_JSON="$CONFIG_JSON" python3 -c '
+import json, os, re, sys
 
 raw = sys.stdin.read()
 pairs = []
@@ -151,8 +151,25 @@ if not pairs:
 if not pairs:
     sys.exit(1)
 
-total_up = 0
-total_down = 0
+# Список прокси-нод берём из config.json (outbounds кроме freedom/blackhole/
+# dns/loopback). Если конфиг прочитать не удалось — фолбэк на список служебных
+# тегов.
+proxy_tags = None
+cfg_path = os.environ.get("XPOWER_CONFIG_JSON", "")
+if cfg_path:
+    try:
+        with open(cfg_path) as f:
+            cfg = json.load(f)
+        proxy_tags = {
+            str(o.get("tag", "")) for o in cfg.get("outbounds", [])
+            if o.get("protocol") not in ("freedom", "blackhole", "dns", "loopback")
+        }
+    except Exception:
+        proxy_tags = None
+
+SERVICE_TAGS = {"api", "direct", "block", "dns-out", "dns-local",
+                "socks-in", "http-in", "tproxy-in", "balancer"}
+
 nodes = {}
 
 for name, value in pairs:
@@ -160,21 +177,26 @@ for name, value in pairs:
     if len(parts) != 4 or parts[2] != "traffic":
         continue
     kind, tag, _, direction = parts
-    if kind not in ("inbound", "outbound"):
+    # Только outbound-трафик: inbound>>>tproxy-in дублирует его, из-за чего
+    # сумма inbound+outbound давала двойной счёт.
+    if kind != "outbound":
         continue
-    if direction == "uplink":
-        total_up += value
-    else:
-        total_down += value
-    # служебные теги не показываем как «ноды»
-    if tag in ("api", "direct", "block", "dns-out", "dns-local",
-               "socks-in", "http-in", "tproxy-in", "balancer"):
+    if direction not in ("uplink", "downlink"):
+        continue
+    if proxy_tags is not None:
+        if tag not in proxy_tags:
+            continue
+    elif tag in SERVICE_TAGS:
         continue
     node = nodes.setdefault(tag, {"up": 0, "down": 0})
     if direction == "uplink":
         node["up"] += value
     else:
         node["down"] += value
+
+# «Всего» = сумма трафика именно через прокси-серверы (совпадает с суммой нод)
+total_up = sum(v["up"] for v in nodes.values())
+total_down = sum(v["down"] for v in nodes.values())
 
 print("TOTAL %d %d" % (total_up, total_down))
 ranked = sorted(nodes.items(), key=lambda kv: kv[1]["up"] + kv[1]["down"], reverse=True)
@@ -234,9 +256,19 @@ do_status() {
     fi
 
     # nftables (требует root)
+    # Только неинтерактивный sudo (-n): иначе status в терминале мог
+    # запрашивать пароль, а при его отсутствии ложно писать «не настроены».
     echo -n "  nftables:         "
-    if sudo nft list table inet xpower >/dev/null 2>&1; then
-        RULE_COUNT=$(sudo nft list table inet xpower 2>/dev/null | grep -c '^\s')
+    local nft_cmd=()
+    if [ "$(id -u)" -eq 0 ]; then
+        nft_cmd=(nft)
+    elif sudo -n true >/dev/null 2>&1; then
+        nft_cmd=(sudo -n nft)
+    fi
+    if [ "${#nft_cmd[@]}" -eq 0 ]; then
+        echo -e "${YELLOW}○ не проверено${NC} (нужен sudo)"
+    elif NFT_OUT="$("${nft_cmd[@]}" list table inet xpower 2>/dev/null)"; then
+        RULE_COUNT=$(printf '%s\n' "$NFT_OUT" | grep -c '^\s' || true)
         echo -e "${GREEN}● настроены${NC} (правил: $RULE_COUNT)"
     else
         echo -e "${RED}○ не настроены${NC}"
@@ -457,7 +489,9 @@ do_traffic() {
     if [ -z "$nodes" ]; then
         echo "  трафика через серверы пока не было"
     else
-        printf "  %-18s %12s %12s\n" "сервер" "отдано" "принято"
+        # Заголовок форматируем через Python: shell printf считает ширину в
+        # байтах, а кириллица занимает 2 байта на символ → колонки разъезжались.
+        python3 -c 'print("  %-18s %12s %12s" % ("сервер", "отдано", "принято"))'
         while read -r _ tag nup ndown; do
             [ -n "$tag" ] || continue
             printf "  %-18s %12s %12s\n" "$tag" "$(human_bytes "$nup")" "$(human_bytes "$ndown")"

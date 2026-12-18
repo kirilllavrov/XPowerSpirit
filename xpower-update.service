@@ -20,11 +20,14 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 # ВАЖНО: при ProtectSystem=strict FS доступен только для чтения,
-# поэтому все пути, куда пишет update-скрипт, должны быть перечислены:
-#   /usr/local/bin/xray — самобинарник Xray
+# поэтому все пути, куда пишет update-скрипт, должны быть перечислены.
+# Указываем КАТАЛОГИ, а не отдельные файлы: скрипт обновляет файлы через
+# mv/rename (атомарно), а для rename нужна запись в каталог, а не в файл.
+#   /usr/local/bin       — бинарник Xray (xray.new → mv)
 #   /run/lock            — flock-файл блокировки
-#   /etc/xpower/state    — сохранённые SHA256
+#   /etc/xpower          — config.json, state/ (SHA256), settings.json
 #   /var/log,/var/cache  — лог и временные файлы
-#   geo-файлы и config.json — обновляются по месту
-ReadWritePaths=/usr/local/bin/xray /run/lock /etc/xpower/state /etc/xpower/config.json /var/log/xpower /var/cache/xpower /opt/xpower/geoip.dat /opt/xpower/geosite.dat
+#   /opt/xpower          — geoip.dat, geosite.dat
+# settings.json перекрывается ReadOnlyPaths (он имеет приоритет).
+ReadWritePaths=/usr/local/bin /run/lock /etc/xpower /var/log/xpower /var/cache/xpower /opt/xpower
 ReadOnlyPaths=/etc/xpower/settings.json

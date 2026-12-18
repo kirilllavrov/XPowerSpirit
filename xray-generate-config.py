@@ -343,11 +343,19 @@ def base_outbounds() -> list:
 
 def make_direct_outbound() -> dict:
     """Стандартный direct (freedom) outbound"""
+    # domainStrategy для freedom перенесён в sockopt: в новых версиях Xray
+    # freedom.domainStrategy устарел (предупреждение при старте).
     return {
         "protocol": "freedom",
         "tag": "direct",
-        "settings": {"domainStrategy": "UseIPv4"},
-        "streamSettings": {"sockopt": {"mark": 2, "tcpKeepAliveInterval": 30}}
+        "settings": {},
+        "streamSettings": {
+            "sockopt": {
+                "mark": 2,
+                "tcpKeepAliveInterval": 30,
+                "domainStrategy": "UseIPv4"
+            }
+        }
     }
 
 

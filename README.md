@@ -119,9 +119,10 @@ xpower-client setup        # переприменить правила nftables
 
 В конфиг включается API Xray (`api.listen = 127.0.0.1:10085`) и счётчики
 `policy.system.stats*`. Поэтому `xpower-client status` показывает суммарный трафик
-и активные ноды (ключи `outbound>>>tag>>>traffic>>>uplink|downlink`), а
-`xpower-client traffic` — разбивку по всем серверам. API слушает только localhost
-и обнуляется при перезапуске Xray. Отключается через `api.enabled: false`.
+через прокси-серверы (сумма по нодам, `outbound>>>tag>>>traffic>>>uplink|downlink`,
+без `direct`/`block`) и активные ноды, а `xpower-client traffic` — разбивку по всем
+серверам. API слушает только localhost и обнуляется при перезапуске Xray.
+Отключается через `api.enabled: false`.
 
 ## Клиент и шлюз: что поддерживается
 

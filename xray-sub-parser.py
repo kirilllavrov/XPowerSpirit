@@ -141,9 +141,11 @@ def parse_vless_uri(uri: str, idx: int):
 
     # ТРАНСПОРТ
     network = get_param("type", "tcp").lower()
-    if network in ("h2", "http2"):
-        network = "http"
-    if network not in ("tcp", "ws", "grpc", "http", "xhttp"):
+    # В Xray 26.12.22 старый HTTP-транспорт удалён; его заменяет XHTTP stream-one
+    legacy_http = network in ("h2", "http2", "http")
+    if legacy_http:
+        network = "xhttp"
+    if network not in ("tcp", "ws", "grpc", "xhttp"):
         network = "tcp"
 
     # SECURITY
@@ -159,7 +161,6 @@ def parse_vless_uri(uri: str, idx: int):
     fp = get_param("fp", None)
     alpn_raw = get_param("alpn", None)
     alpn = [x.strip() for x in alpn_raw.split(",")] if alpn_raw else None
-    allow_insecure = get_param("allowInsecure", "0") in ("1", "true", "yes")
 
     # REALITY
     pbk = get_param("pbk", None)
@@ -171,6 +172,8 @@ def parse_vless_uri(uri: str, idx: int):
     host_header = get_param("host", None)
     grpc_service = get_param("serviceName", None) or get_param("grpc-service-name", None)
     xhttp_mode = get_param("mode", None)
+    if legacy_http and not xhttp_mode:
+        xhttp_mode = "stream-one"
     extra_raw = get_param("extra", None)
 
     # SETTINGS
@@ -201,8 +204,6 @@ def parse_vless_uri(uri: str, idx: int):
             tls["alpn"] = alpn
         if fp:
             tls["fingerprint"] = fp
-        if allow_insecure:
-            tls["allowInsecure"] = True
         if tls:
             stream["tlsSettings"] = tls
 
@@ -225,7 +226,7 @@ def parse_vless_uri(uri: str, idx: int):
     if network == "ws":
         ws = {"path": path}
         if host_header:
-            ws["headers"] = {"Host": host_header}
+            ws["host"] = host_header
         stream["wsSettings"] = ws
 
     elif network == "grpc":
@@ -234,16 +235,10 @@ def parse_vless_uri(uri: str, idx: int):
             grpc["serviceName"] = grpc_service
         stream["grpcSettings"] = grpc
 
-    elif network == "http":
-        http = {"path": path}
-        if host_header:
-            http["host"] = [host_header]
-        stream["httpSettings"] = http
-
     elif network == "xhttp":
         xhttp = {"path": path}
         if host_header:
-            xhttp["host"] = [host_header]
+            xhttp["host"] = host_header
         if xhttp_mode:
             xhttp["mode"] = xhttp_mode
 

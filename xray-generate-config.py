@@ -190,6 +190,61 @@ def flatten_outbound_settings(protocol: str, settings) -> dict:
     return settings
 
 
+def migrate_stream_settings(stream: dict) -> None:
+    """
+    Убирает/переводит удалённые и устаревшие поля streamSettings из подписок:
+      - tlsSettings.allowInsecure удалён в Xray 26.12.22 (pcs/vcn не выводятся
+        из URI, поэтому просто убираем и используем обычную проверку сертификата);
+      - wsSettings.headers.Host -> wsSettings.host;
+      - xhttpSettings.host должен быть строкой, а не массивом;
+      - старый транспорт http/h2 -> xhttp stream-one.
+    """
+    if not isinstance(stream, dict):
+        return
+
+    tls = stream.get("tlsSettings")
+    if isinstance(tls, dict):
+        tls.pop("allowInsecure", None)
+
+    for key in ("wsSettings", "httpupgradeSettings"):
+        ws = stream.get(key)
+        if not isinstance(ws, dict):
+            continue
+        headers = ws.get("headers")
+        if isinstance(headers, dict):
+            for hkey in list(headers):
+                if hkey.lower() == "host":
+                    host = headers.pop(hkey)
+                    if host and not ws.get("host"):
+                        ws["host"] = str(host)
+            if not headers:
+                ws.pop("headers", None)
+
+    xhttp = stream.get("xhttpSettings")
+    if isinstance(xhttp, dict) and isinstance(xhttp.get("host"), list):
+        hosts = xhttp["host"]
+        xhttp["host"] = str(hosts[0]) if hosts else ""
+
+    net_key = "method" if "method" in stream else "network"
+    net = stream.get(net_key)
+    if isinstance(net, str) and net.lower() in ("http", "h2", "http2"):
+        stream[net_key] = "xhttp"
+        old_http = stream.pop("httpSettings", None)
+        xhttp = stream.get("xhttpSettings")
+        if not isinstance(xhttp, dict):
+            xhttp = {}
+            stream["xhttpSettings"] = xhttp
+        if isinstance(old_http, dict):
+            if old_http.get("path") and not xhttp.get("path"):
+                xhttp["path"] = old_http["path"]
+            old_host = old_http.get("host")
+            if isinstance(old_host, list):
+                old_host = old_host[0] if old_host else None
+            if old_host and not xhttp.get("host"):
+                xhttp["host"] = str(old_host)
+        xhttp.setdefault("mode", "stream-one")
+
+
 def normalize_outbound(ob: dict) -> dict:
     """
     Дополняет outbound из подписки недостающими полями.
@@ -198,6 +253,8 @@ def normalize_outbound(ob: dict) -> dict:
     # Убеждаемся, что streamSettings существует
     if "streamSettings" not in ob:
         ob["streamSettings"] = {}
+
+    migrate_stream_settings(ob["streamSettings"])
     
     # Добавляем sockopt с правильными параметрами
     if "sockopt" not in ob["streamSettings"]:
@@ -402,11 +459,18 @@ def make_direct_outbound() -> dict:
 
 
 def make_block_outbound() -> dict:
-    """Стандартный block (blackhole) outbound"""
+    """Стандартный block outbound: freedom + firewall (blackhole устарел)"""
     return {
-        "protocol": "blackhole",
+        "protocol": "freedom",
         "tag": "block",
-        "settings": {"response": {"type": "http"}}
+        "settings": {
+            "firewall": [
+                {
+                    "action": "block",
+                    "reply": {"type": "http"}
+                }
+            ]
+        }
     }
 
 

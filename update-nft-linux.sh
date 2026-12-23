@@ -64,9 +64,16 @@ try:
         cfg = json.load(f)
     addrs = set()
     for ob in cfg.get("outbounds", []):
-        for vnext in ob.get("settings", {}).get("vnext", []):
-            addr = vnext.get("address")
-            if isinstance(addr, str) and "." in addr and addr not in ("hole","0.0.0.0","127.0.0.1"):
+        s = ob.get("settings") or {}
+        candidates = []
+        if isinstance(s.get("address"), str):
+            candidates.append(s["address"])
+        for key in ("vnext", "servers"):
+            for item in s.get(key, []) or []:
+                if isinstance(item, dict) and isinstance(item.get("address"), str):
+                    candidates.append(item["address"])
+        for addr in candidates:
+            if "." in addr and addr not in ("hole","0.0.0.0","127.0.0.1"):
                 addrs.add(addr)
     for a in sorted(addrs):
         print(a)

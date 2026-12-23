@@ -178,15 +178,15 @@ def parse_vless_uri(uri: str, idx: int):
     if flow:
         user_obj["flow"] = flow
 
+    # Xray 26.12.22+ removed settings.vnext/servers: outbound settings are flat.
     settings = {
-        "vnext": [
-            {
-                "address": host,
-                "port": port,
-                "users": [user_obj]
-            }
-        ]
+        "address": host,
+        "port": port,
+        "id": user_obj["id"],
+        "encryption": user_obj.get("encryption", "none"),
     }
+    if flow:
+        settings["flow"] = flow
 
     # STREAM SETTINGS
     stream = {"network": network}
@@ -265,12 +265,59 @@ def parse_vless_uri(uri: str, idx: int):
 #   УНИФИЦИРОВАННЫЙ РЕЖИМ (--ua)
 # ============================================
 
+def outbound_address(ob: dict) -> str:
+    """Адрес outbound'а в новом (плоском) и старом (vnext/servers) формате."""
+    try:
+        settings = ob.get("settings", {})
+        addr = settings.get("address")
+        if isinstance(addr, str) and addr:
+            return addr
+        for key in ("vnext", "servers"):
+            items = settings.get(key)
+            if isinstance(items, list) and items:
+                return str(items[0].get("address", "") or "")
+    except Exception:
+        pass
+    return ""
+
+
+def flatten_outbound_settings(protocol: str, settings: dict) -> dict:
+    """
+    Переводит старый формат outbound'ов Xray (VLESS/VMess settings.vnext,
+    Trojan/Shadowsocks settings.servers) в плоский settings.
+    Начиная с Xray 26.12.22 старый формат удалён и отвергается при загрузке.
+    """
+    if not isinstance(settings, dict):
+        return settings
+
+    if "vnext" in settings and isinstance(settings["vnext"], list) and settings["vnext"]:
+        first = settings["vnext"][0] or {}
+        users = first.get("users") or [{}]
+        user = users[0] if isinstance(users[0], dict) else {}
+        flat = {"address": first.get("address", ""), "port": first.get("port", 443)}
+        for key, value in user.items():
+            if value not in (None, ""):
+                flat[key] = value
+        # Сохраняем прочие поля settings, если панель их добавила
+        for key, value in settings.items():
+            if key not in ("vnext", "servers"):
+                flat.setdefault(key, value)
+        return flat
+
+    if "servers" in settings and isinstance(settings["servers"], list) and settings["servers"]:
+        first = settings["servers"][0] or {}
+        flat = dict(first)
+        for key, value in settings.items():
+            if key not in ("vnext", "servers"):
+                flat.setdefault(key, value)
+        return flat
+
+    return settings
+
+
 def is_hole(ob: dict) -> bool:
     """Проверяет, является ли outbound сигналом hole (окончание подписки)"""
-    try:
-        return ob.get("settings", {}).get("vnext", [{}])[0].get("address", "") == "hole"
-    except Exception:
-        return False
+    return outbound_address(ob) == "hole"
 
 
 def is_placeholder(ob: dict) -> bool:
@@ -279,13 +326,14 @@ def is_placeholder(ob: dict) -> bool:
     Критерии: address=0.0.0.0/127.0.0.1/hole, port=1, UUID=000...
     """
     try:
-        vnext = ob.get("settings", {}).get("vnext", [{}])[0]
-        addr = vnext.get("address", "")
+        settings = flatten_outbound_settings(
+            (ob.get("protocol") or "").lower(), ob.get("settings", {}))
+        addr = settings.get("address", "")
         if addr in ("0.0.0.0", "127.0.0.1", "hole"):
             return True
-        if str(vnext.get("port", 0)) == "1":
+        if str(settings.get("port", 0)) == "1":
             return True
-        uid = vnext.get("users", [{}])[0].get("id", "")
+        uid = settings.get("id") or settings.get("uuid") or ""
         if uid == "00000000-0000-0000-0000-000000000000":
             return True
     except Exception:
@@ -295,15 +343,13 @@ def is_placeholder(ob: dict) -> bool:
 
 def to_xray_outbound(ob: dict):
     """
-    Приводит outbound к формату Xray.
+    Приводит outbound к формату Xray 26.12.22+ (плоский settings).
 
-    Часть панелей (Happ/sing-box-совместимые) отдаёт "плоский" settings:
+    Панели (Happ/sing-box-совместимые) уже отдают плоский settings:
         {"id": ..., "flow": ..., "address": ..., "port": ...}
-    вместо Xray-вида:
+    а старые Xray-подписки — вложенный:
         {"vnext": [{"address": ..., "port": ..., "users": [...]}]}
-
-    Xray валидирует такой outbound без ошибки, но соединяться ему некуда:
-    он попадал в балансировщик как рабочий сервер и трафик в него падал.
+    Второй вариант с 26.12.22 отвергается загрузчиком конфигурации.
 
     Возвращает None, если адреса нет вовсе (нерабочий outbound).
     """
@@ -312,8 +358,8 @@ def to_xray_outbound(ob: dict):
     if not isinstance(settings, dict):
         return ob
 
-    # Уже в формате Xray
     if "vnext" in settings or "servers" in settings:
+        ob["settings"] = flatten_outbound_settings(protocol, settings)
         return ob
 
     addr = settings.get("address")
@@ -326,29 +372,35 @@ def to_xray_outbound(ob: dict):
         port = 0
 
     if protocol in ("vless", "vmess"):
-        user = {"id": settings.get("id") or settings.get("uuid") or ""}
-        for key in ("encryption", "flow", "security", "level"):
-            if settings.get(key) not in (None, ""):
-                user[key] = settings[key]
-        user.setdefault("encryption", "none")
-        ob["settings"] = {
-            "vnext": [{"address": addr, "port": port or 443, "users": [user]}]
-        }
+        if not (settings.get("id") or settings.get("uuid")):
+            return None
+        ob["settings"] = flatten_outbound_settings(protocol, settings)
+        flat = ob["settings"]
+        if not flat.get("port"):
+            flat["port"] = port or 443
+        if not flat.get("uuid") and not flat.get("id"):
+            return None
+        if "uuid" in flat and "id" not in flat:
+            flat["id"] = flat.pop("uuid")
+        if protocol == "vless":
+            flat.setdefault("encryption", "none")
         return ob
 
     if protocol == "trojan":
-        ob["settings"] = {
-            "servers": [{"address": addr, "port": port or 443,
-                         "password": settings.get("password", "")}]
-        }
+        ob["settings"] = flatten_outbound_settings(protocol, settings)
+        flat = ob["settings"]
+        if not flat.get("port"):
+            flat["port"] = port or 443
+        flat.setdefault("password", "")
         return ob
 
     if protocol == "shadowsocks":
-        ob["settings"] = {
-            "servers": [{"address": addr, "port": port or 8388,
-                         "method": settings.get("method", "aes-256-gcm"),
-                         "password": settings.get("password", "")}]
-        }
+        ob["settings"] = flatten_outbound_settings(protocol, settings)
+        flat = ob["settings"]
+        if not flat.get("port"):
+            flat["port"] = port or 8388
+        flat.setdefault("method", "aes-256-gcm")
+        flat.setdefault("password", "")
         return ob
 
     return ob
@@ -411,11 +463,7 @@ def parse_json_subscription(raw_data: str, remarks_filter: str = '') -> dict:
 
             # Пропускаем заглушки (невалидные серверы)
             if is_placeholder(ob):
-                try:
-                    addr = ob.get("settings", {}).get("vnext", [{}])[0].get("address", "")
-                    print(f"  → Пропускаем заглушку: {addr}", file=sys.stderr)
-                except Exception:
-                    pass
+                print(f"  → Пропускаем заглушку: {outbound_address(ob)}", file=sys.stderr)
                 continue
 
             # "Плоский" (sing-box/Happ) settings → формат Xray
@@ -549,11 +597,7 @@ def unified_main():
                         hole = True
                         continue
                     if is_placeholder(ob):
-                        try:
-                            addr = ob.get("settings", {}).get("vnext", [{}])[0].get("address", "")
-                            print(f"  → Пропускаем заглушку: {addr}", file=sys.stderr)
-                        except Exception:
-                            pass
+                        print(f"  → Пропускаем заглушку: {outbound_address(ob)}", file=sys.stderr)
                         continue
                     outbounds.append(ob)
                     idx += 1

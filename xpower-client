@@ -356,9 +356,10 @@ outbounds = [o for o in cfg.get('outbounds', []) if o.get('protocol') == 'vless'
 if outbounds:
     for o in outbounds:
         tag = o.get('tag', '?')
-        vnext = o.get('settings', {}).get('vnext', [{}])[0]
-        addr = vnext.get('address', '?')
-        port = vnext.get('port', '?')
+        s = o.get('settings', {})
+        vnext = (s.get('vnext') or [{}])[0]
+        addr = s.get('address') or vnext.get('address', '?')
+        port = s.get('port') or vnext.get('port', '?')
         net = o.get('streamSettings', {}).get('network', '?')
         sec = o.get('streamSettings', {}).get('security', 'none')
         print(f'    {tag}: {addr}:{port} ({net}/{sec})')
@@ -444,12 +445,13 @@ outbounds = [o for o in cfg.get('outbounds', []) if o.get('protocol') == 'vless'
 print(f'Прокси-серверов: {len(outbounds)}')
 for o in outbounds:
     tag = o.get('tag', '?')
-    vnext = o.get('settings', {}).get('vnext', [{}])[0]
-    addr = vnext.get('address', '?')
-    port = vnext.get('port', '?')
-    user = vnext.get('users', [{}])[0]
-    uid = user.get('id', '?')
-    flow = user.get('flow', '')
+    s = o.get('settings', {})
+    vnext = (s.get('vnext') or [{}])[0]
+    addr = s.get('address') or vnext.get('address', '?')
+    port = s.get('port') or vnext.get('port', '?')
+    user = (vnext.get('users') or [{}])[0]
+    uid = s.get('id') or user.get('id', '?')
+    flow = s.get('flow') or user.get('flow', '')
     net = o.get('streamSettings', {}).get('network', '?')
     sec = o.get('streamSettings', {}).get('security', 'none')
     print(f'  [{tag}]')
